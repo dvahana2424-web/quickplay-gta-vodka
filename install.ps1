@@ -1,0 +1,506 @@
+<#
+    GTA VI -> VODKA launcher setup for an installed QuickPlay library.
+    Does not modify the Hammer Decky downgrade installer.
+
+    Usage (Windows PowerShell):
+        irm https://raw.githubusercontent.com/dvahana2424-web/quickplay-gta-vodka/main/install.ps1 | iex
+#>
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference     = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+$InstallerUa = 'QuickPlayVodkaSetup/1.0'
+$Repo        = 'skuza-oss/vodka'
+$FallbackTag = 'v0.7.7'
+$FallbackZip = 'https://github.com/skuza-oss/vodka/releases/download/v0.7.7/vodka-win64.zip'
+$FallbackSha = '33adef9bf127396137a40876e6ff0eae59da65ca95745c61224234db10961971'
+$GameExeName = 'game_scarlett_master.exe'
+
+$work = $null
+$failed = $false
+
+function Write-Step([string]$message) {
+    Write-Host $message -ForegroundColor Cyan
+}
+
+function Test-UnderPath([string]$child, [string]$parent) {
+    if ([string]::IsNullOrWhiteSpace($child) -or [string]::IsNullOrWhiteSpace($parent)) { return $false }
+    $c = [IO.Path]::GetFullPath($child).TrimEnd('\')
+    $p = [IO.Path]::GetFullPath($parent).TrimEnd('\')
+    if ($c.Equals($p, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    return $c.StartsWith($p + '\', [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Add-QuickPlayRoot([System.Collections.Generic.List[string]]$list, [string]$path) {
+    if ([string]::IsNullOrWhiteSpace($path)) { return }
+    $full = $path.Trim().Trim('"').TrimEnd('\')
+    if (-not (Test-Path -LiteralPath (Join-Path $full 'QuickPlay.exe'))) { return }
+    try { $full = [IO.Path]::GetFullPath($full) } catch { return }
+    if (-not $list.Contains($full)) { [void]$list.Add($full) }
+}
+
+function Get-LnkTarget([string]$lnkPath) {
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        return $shell.CreateShortcut($lnkPath).TargetPath
+    } catch {
+        return $null
+    }
+}
+
+function Find-QuickPlayRoots {
+    $roots = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($dir in @(
+            'C:\Program Files (x86)\QuickPlay',
+            'C:\Program Files\QuickPlay'
+        )) {
+        Add-QuickPlayRoot $roots $dir
+    }
+
+    $regRoots = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    )
+    foreach ($regRoot in $regRoots) {
+        foreach ($item in @(Get-ItemProperty $regRoot -ErrorAction SilentlyContinue)) {
+            if ($item.DisplayName -notmatch '^QuickPlay(\s|$)') { continue }
+            Add-QuickPlayRoot $roots $item.InstallLocation
+            if ($item.DisplayIcon) {
+                Add-QuickPlayRoot $roots (Split-Path -Parent ($item.DisplayIcon -replace ',.*$', ''))
+            }
+            if ($item.UninstallString -match 'File\s+"([^"]+)"') {
+                Add-QuickPlayRoot $roots (Split-Path -Parent $Matches[1])
+            }
+        }
+    }
+
+    foreach ($proc in @(Get-Process -Name 'QuickPlay' -ErrorAction SilentlyContinue)) {
+        try { Add-QuickPlayRoot $roots (Split-Path -Parent $proc.Path) } catch {}
+    }
+
+    $lnkDirs = @(
+        [Environment]::GetFolderPath('Desktop'),
+        (Join-Path $env:USERPROFILE 'Desktop'),
+        (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs'),
+        (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'),
+        (Join-Path $env:PUBLIC 'Desktop')
+    ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique
+
+    foreach ($dir in $lnkDirs) {
+        foreach ($lnk in @(Get-ChildItem -LiteralPath $dir -Filter 'QuickPlay.lnk' -Recurse -ErrorAction SilentlyContinue)) {
+            $target = Get-LnkTarget $lnk.FullName
+            if ($target) { Add-QuickPlayRoot $roots (Split-Path -Parent $target) }
+        }
+    }
+
+    return $roots
+}
+
+function Test-GtaName([string]$name) {
+    if ([string]::IsNullOrWhiteSpace($name)) { return $false }
+    $text = [Net.WebUtility]::HtmlDecode($name).Trim()
+    if ($text -match 'Grand\s+Theft\s+Auto\s*(VI|6)\b') { return $true }
+    if ($text -match '(^|[^A-Za-z0-9])GTA\s*(VI|6)\b') { return $true }
+    return $false
+}
+
+function Find-ScarlettExe([string]$root) {
+    if ([string]::IsNullOrWhiteSpace($root) -or -not (Test-Path -LiteralPath $root)) { return $null }
+    $direct = Join-Path $root $GameExeName
+    if (Test-Path -LiteralPath $direct) { return (Get-Item -LiteralPath $direct) }
+    return Get-ChildItem -LiteralPath $root -Filter $GameExeName -File -Recurse -ErrorAction SilentlyContinue |
+        Sort-Object { $_.FullName.Length } |
+        Select-Object -First 1
+}
+
+function Read-JsonFile([string]$path) {
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    $raw = [IO.File]::ReadAllText($path)
+    if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
+    return $raw | ConvertFrom-Json
+}
+
+function Get-DownloadDir([string]$qpRoot) {
+    $settings = Read-JsonFile (Join-Path $qpRoot 'settings.json')
+    if (-not $settings -or [string]::IsNullOrWhiteSpace($settings.download_dir)) { return $null }
+    try {
+        $full = [IO.Path]::GetFullPath([string]$settings.download_dir)
+    } catch {
+        return $null
+    }
+    if (Test-Path -LiteralPath $full) { return $full }
+    return $null
+}
+
+function Find-GtaInstall([string]$qpRoot) {
+    $libraryPath = Join-Path $qpRoot 'library.json'
+    $library = Read-JsonFile $libraryPath
+    $downloadDir = Get-DownloadDir $qpRoot
+    $entry = $null
+    $games = @()
+    if ($library -and $library.games) { $games = @($library.games) }
+
+    foreach ($game in $games) {
+        if (Test-GtaName ([string]$game.title)) {
+            $entry = $game
+            break
+        }
+    }
+
+    $searchRoots = New-Object 'System.Collections.Generic.List[string]'
+    if ($entry) {
+        if ($entry.exe_path -and ([IO.Path]::GetFileName([string]$entry.exe_path) -eq $GameExeName) -and (Test-Path -LiteralPath ([string]$entry.exe_path))) {
+            return [pscustomobject]@{
+                Title      = [string]$entry.title
+                InstallDir = [string]$entry.install_dir
+                Exe        = Get-Item -LiteralPath ([string]$entry.exe_path)
+                Library    = $libraryPath
+            }
+        }
+        if ($entry.install_dir) { [void]$searchRoots.Add([string]$entry.install_dir) }
+    }
+
+    if ($downloadDir) {
+        foreach ($dir in @(Get-ChildItem -LiteralPath $downloadDir -Directory -ErrorAction SilentlyContinue)) {
+            if (Test-GtaName $dir.Name) { [void]$searchRoots.Add($dir.FullName) }
+        }
+        if ($searchRoots.Count -eq 0) { [void]$searchRoots.Add($downloadDir) }
+    }
+
+    foreach ($root in $searchRoots) {
+        $exe = Find-ScarlettExe $root
+        if ($exe) {
+            $title = 'Grand Theft Auto VI'
+            if ($entry -and $entry.title) { $title = [string]$entry.title }
+            $installDir = $root
+            if ($entry -and $entry.install_dir -and (Test-UnderPath $exe.FullName ([string]$entry.install_dir))) {
+                $installDir = [string]$entry.install_dir
+            }
+            return [pscustomobject]@{
+                Title      = $title
+                InstallDir = $installDir
+                Exe        = $exe
+                Library    = $libraryPath
+            }
+        }
+    }
+
+    return [pscustomobject]@{
+        Title      = $(if ($entry) { [string]$entry.title } else { 'Grand Theft Auto VI' })
+        InstallDir = $(if ($entry) { [string]$entry.install_dir } else { '' })
+        Exe        = $null
+        Library    = $libraryPath
+        Download   = $downloadDir
+    }
+}
+
+function Get-LibraryRoot([string]$qpRoot, [string]$installDir, [string]$gameDir) {
+    $downloadDir = Get-DownloadDir $qpRoot
+    $candidate = $null
+    if ($downloadDir) {
+        $candidate = $downloadDir
+    } elseif ($installDir) {
+        $candidate = Split-Path -Parent ([IO.Path]::GetFullPath($installDir))
+    } else {
+        $candidate = Split-Path -Parent ([IO.Path]::GetFullPath($gameDir))
+    }
+
+    $vodkaDir = Join-Path $candidate 'VODKA'
+    if (Test-UnderPath $vodkaDir $gameDir) {
+        $parent = Split-Path -Parent ([IO.Path]::GetFullPath($gameDir))
+        if ($parent) { $vodkaDir = Join-Path $parent 'VODKA' }
+    }
+    return $vodkaDir
+}
+
+function Test-WritableDirectory([string]$dir) {
+    try {
+        if (-not (Test-Path -LiteralPath $dir)) {
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        }
+        $probe = Join-Path $dir ('.vodka_write_' + [Guid]::NewGuid().ToString('N'))
+        [IO.File]::WriteAllText($probe, 'ok')
+        Remove-Item -LiteralPath $probe -Force
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Save-Url([string]$url, [string]$dest) {
+    if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+        $prev = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & curl.exe -fL --retry 5 --retry-delay 2 -A $InstallerUa -o $dest $url 2>&1 | Out-Null
+        } finally {
+            $ErrorActionPreference = $prev
+        }
+        if ($LASTEXITCODE -ne 0) { throw "Download failed (curl exit $LASTEXITCODE)." }
+        return
+    }
+    Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing -UserAgent $InstallerUa
+}
+
+function Get-VodkaRelease {
+    try {
+        $headers = @{
+            'User-Agent' = $InstallerUa
+            'Accept'     = 'application/vnd.github+json'
+        }
+        $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers $headers
+        $zip = @($release.assets) | Where-Object { $_.name -eq 'vodka-win64.zip' } | Select-Object -First 1
+        $sums = @($release.assets) | Where-Object { $_.name -eq 'SHA256SUMS.txt' } | Select-Object -First 1
+        if ($release.tag_name -and $zip.browser_download_url) {
+            return [pscustomobject]@{
+                Tag    = [string]$release.tag_name
+                ZipUrl = [string]$zip.browser_download_url
+                SumUrl = $(if ($sums) { [string]$sums.browser_download_url } else { '' })
+            }
+        }
+    } catch {
+        Write-Host "  Could not read the latest release ($($_.Exception.Message)). Using $FallbackTag." -ForegroundColor Yellow
+    }
+    return [pscustomobject]@{
+        Tag    = $FallbackTag
+        ZipUrl = $FallbackZip
+        SumUrl = "https://github.com/$Repo/releases/download/$FallbackTag/SHA256SUMS.txt"
+    }
+}
+
+function Get-ExpectedHash([string]$tag, [string]$sumUrl, [string]$workDir) {
+    if ($tag -eq $FallbackTag) { return $FallbackSha }
+    if ([string]::IsNullOrWhiteSpace($sumUrl)) { throw "No SHA256SUMS.txt for VODKA $tag." }
+    $sumFile = Join-Path $workDir 'SHA256SUMS.txt'
+    Save-Url $sumUrl $sumFile
+    $line = @(Get-Content -LiteralPath $sumFile) | Where-Object { $_ -match 'vodka-win64\.zip' } | Select-Object -First 1
+    if ($line -match '([a-fA-F0-9]{64})') { return $Matches[1].ToLowerInvariant() }
+    throw "SHA256SUMS.txt for $tag does not list vodka-win64.zip."
+}
+
+function Expand-VodkaZip([string]$zipPath, [string]$destDir) {
+    $stage = Join-Path $work 'extract'
+    New-Item -ItemType Directory -Path $stage -Force | Out-Null
+    Expand-Archive -LiteralPath $zipPath -DestinationPath $stage -Force
+    $launchers = @(Get-ChildItem -LiteralPath $stage -Filter 'vodka-launcher.exe' -File -Recurse -ErrorAction SilentlyContinue)
+    $source = $null
+    foreach ($launcher in $launchers) {
+        if (Test-Path -LiteralPath (Join-Path $launcher.DirectoryName 'vodka.exe')) {
+            $source = $launcher.DirectoryName
+            break
+        }
+    }
+    if (-not $source) { throw 'The VODKA archive does not contain vodka-launcher.exe and vodka.exe.' }
+
+    if (-not (Test-Path -LiteralPath $destDir)) {
+        New-Item -ItemType Directory -Path $destDir -Force | Out-Null
+    }
+    # Keep an existing data\ and cache\ so a re-run does not wipe saves or shaders.
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & robocopy.exe $source $destDir /E /NFL /NDL /NJH /NJS /nc /ns /np /R:2 /W:1 | Out-Null
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    if ($LASTEXITCODE -ge 8) { throw "Could not copy VODKA into $destDir (robocopy exit $LASTEXITCODE)." }
+
+    $core = Join-Path $destDir 'vodka.exe'
+    $launcherExe = Join-Path $destDir 'vodka-launcher.exe'
+    if (-not (Test-Path -LiteralPath $core) -or -not (Test-Path -LiteralPath $launcherExe)) {
+        throw 'VODKA did not land in the library folder.'
+    }
+    return [pscustomobject]@{ Core = $core; Launcher = $launcherExe }
+}
+
+function Write-VodkaConfig([string]$destDir, [string]$gameDir, [string]$core, [string]$dataDir, [string]$cacheDir) {
+    $configPath = Join-Path $destDir 'launcher-config.json'
+    $cfg = $null
+    if (Test-Path -LiteralPath $configPath) {
+        try { $cfg = Read-JsonFile $configPath } catch { $cfg = $null }
+    }
+    if (-not $cfg) { $cfg = [pscustomobject]@{} }
+    if (-not ($cfg.PSObject.Properties.Name -contains 'paths') -or -not $cfg.paths) {
+        $cfg | Add-Member -NotePropertyName 'paths' -NotePropertyValue ([pscustomobject]@{}) -Force
+    }
+    $values = @{
+        gameDir  = $gameDir
+        larpExe  = $core
+        dataDir  = $dataDir
+        cacheDir = $cacheDir
+    }
+    foreach ($key in $values.Keys) {
+        if ($cfg.paths.PSObject.Properties.Name -contains $key) {
+            $cfg.paths.$key = $values[$key]
+        } else {
+            $cfg.paths | Add-Member -NotePropertyName $key -NotePropertyValue $values[$key]
+        }
+    }
+    $json = ($cfg | ConvertTo-Json -Depth 30).Trim() + "`n"
+    $utf8 = New-Object System.Text.UTF8Encoding $false
+    [IO.File]::WriteAllText($configPath, $json, $utf8)
+    [IO.File]::WriteAllBytes((Join-Path $destDir 'vodka-portable.txt'), [byte[]]::new(0))
+}
+
+function Get-WritableDesktop {
+    $candidates = @(
+        [Environment]::GetFolderPath('Desktop'),
+        (Join-Path $env:USERPROFILE 'Desktop'),
+        [Environment]::GetFolderPath('CommonDesktopDirectory'),
+        (Join-Path $env:PUBLIC 'Desktop')
+    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+
+    foreach ($dir in $candidates) {
+        try {
+            if (-not (Test-Path -LiteralPath $dir)) {
+                New-Item -ItemType Directory -Path $dir -Force | Out-Null
+            }
+            $probe = Join-Path $dir ('.gta_write_' + [Guid]::NewGuid().ToString('N'))
+            [IO.File]::WriteAllText($probe, 'ok')
+            Remove-Item -LiteralPath $probe -Force
+            return $dir
+        } catch {
+            continue
+        }
+    }
+    return $null
+}
+
+function New-GtaShortcut([string]$launcher, [string]$workDir, [string]$iconSource) {
+    $desktop = Get-WritableDesktop
+    if (-not $desktop) { throw 'No writable Desktop folder found.' }
+    $lnk = Join-Path $desktop 'GTA VI.lnk'
+    $shell = New-Object -ComObject WScript.Shell
+    $sc = $shell.CreateShortcut($lnk)
+    $sc.TargetPath = $launcher
+    $sc.Arguments = '--play'
+    $sc.WorkingDirectory = $workDir
+    $sc.WindowStyle = 1
+    $sc.Description = 'GTA VI'
+    if ($iconSource -match '\.ico$') {
+        $sc.IconLocation = $iconSource
+    } else {
+        $sc.IconLocation = "$iconSource,0"
+    }
+    $sc.Save()
+    return $lnk
+}
+
+try {
+    Write-Host ''
+    Write-Host '==============================================' -ForegroundColor Cyan
+    Write-Host '  GTA VI  -  VODKA launcher setup' -ForegroundColor Cyan
+    Write-Host '==============================================' -ForegroundColor Cyan
+
+    Write-Step 'Checking QuickPlay...'
+    $qpRoots = @(Find-QuickPlayRoots)
+    if ($qpRoots.Count -eq 0) {
+        throw 'QuickPlay is not installed. Install QuickPlay first, then run this again.'
+    }
+
+    $chosen = $null
+    $lastMiss = $null
+    foreach ($qpRoot in $qpRoots) {
+        Write-Host "  Found QuickPlay: $qpRoot" -ForegroundColor DarkGray
+        $hit = Find-GtaInstall $qpRoot
+        if ($hit.Exe) {
+            $chosen = [pscustomobject]@{ Root = $qpRoot; Game = $hit }
+            break
+        }
+        $lastMiss = $hit
+    }
+    if (-not $chosen) {
+        $where = $lastMiss.Library
+        if ($lastMiss.InstallDir) {
+            throw "QuickPlay is installed, but $GameExeName was not found under '$($lastMiss.InstallDir)'."
+        }
+        throw "QuickPlay is installed, but Grand Theft Auto VI is not in the library ($where)."
+    }
+
+    $qpRoot = $chosen.Root
+    $gameDir = [IO.Path]::GetFullPath($chosen.Game.Exe.DirectoryName)
+    $installDir = $chosen.Game.InstallDir
+    if ([string]::IsNullOrWhiteSpace($installDir)) { $installDir = $gameDir }
+    Write-Host "  Game folder: $gameDir" -ForegroundColor Green
+
+    $vodkaDir = Get-LibraryRoot $qpRoot $installDir $gameDir
+    Write-Step "Installing VODKA into the QuickPlay library..."
+    Write-Host "  $vodkaDir" -ForegroundColor DarkGray
+    if (-not (Test-WritableDirectory (Split-Path -Parent $vodkaDir))) {
+        throw "Cannot write to the QuickPlay library folder. Open PowerShell as Administrator and run this command again.`n$vodkaDir"
+    }
+    if (-not (Test-WritableDirectory $vodkaDir)) {
+        throw "Cannot create the VODKA folder. Open PowerShell as Administrator and run this command again.`n$vodkaDir"
+    }
+
+    $work = Join-Path $env:TEMP ('vodka_setup_' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $work -Force | Out-Null
+
+    $release = Get-VodkaRelease
+    Write-Step "Downloading VODKA $($release.Tag)..."
+    $zipPath = Join-Path $work 'vodka-win64.zip'
+    Save-Url $release.ZipUrl $zipPath
+    $zipInfo = Get-Item -LiteralPath $zipPath
+    if ($zipInfo.Length -lt 5MB) { throw 'The VODKA download is too small to be the real archive.' }
+    $header = New-Object byte[] 2
+    $stream = [IO.File]::OpenRead($zipPath)
+    try { [void]$stream.Read($header, 0, 2) } finally { $stream.Close() }
+    if ($header[0] -ne 0x50 -or $header[1] -ne 0x4B) { throw 'The VODKA download is not a zip file.' }
+
+    $expected = Get-ExpectedHash $release.Tag $release.SumUrl $work
+    $actual = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $expected.ToLowerInvariant()) {
+        throw "VODKA zip hash does not match the published checksum.`nExpected $expected`nGot      $actual"
+    }
+    Write-Host '  Checksum OK' -ForegroundColor Green
+
+    Write-Step 'Extracting VODKA...'
+    $bins = Expand-VodkaZip $zipPath $vodkaDir
+    $dataDir = Join-Path $vodkaDir 'data'
+    $cacheDir = Join-Path $vodkaDir 'cache'
+    foreach ($dir in @($dataDir, $cacheDir)) {
+        if (-not (Test-Path -LiteralPath $dir)) {
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        }
+    }
+
+    Write-Step 'Saving game folder, VODKA core, data, and shader cache...'
+    Write-VodkaConfig $vodkaDir $gameDir $bins.Core $dataDir $cacheDir
+    Write-Host "  Game folder   : $gameDir" -ForegroundColor DarkGray
+    Write-Host "  VODKA core    : $($bins.Core)" -ForegroundColor DarkGray
+    Write-Host "  Data          : $dataDir" -ForegroundColor DarkGray
+    Write-Host "  Shader cache  : $cacheDir" -ForegroundColor DarkGray
+
+    Write-Step 'Creating the GTA VI desktop shortcut...'
+    $icon = $chosen.Game.Exe.FullName
+    $ico = Get-ChildItem -LiteralPath $gameDir -Filter '*.ico' -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match 'gta|vi|scarlett' } |
+        Select-Object -First 1
+    if ($ico) { $icon = $ico.FullName }
+    $shortcut = New-GtaShortcut $bins.Launcher $vodkaDir $icon
+
+    Write-Host ''
+    Write-Host '==============================================' -ForegroundColor Green
+    Write-Host '  GTA VI is ready to play' -ForegroundColor Green
+    Write-Host "  VODKA    : $vodkaDir" -ForegroundColor Green
+    Write-Host "  Shortcut : $shortcut" -ForegroundColor Green
+    Write-Host '  Double-click GTA VI on the desktop.' -ForegroundColor Green
+    Write-Host '==============================================' -ForegroundColor Green
+}
+catch {
+    $failed = $true
+    Write-Host ''
+    Write-Host "Setup failed: $($_.Exception.Message)" -ForegroundColor Red
+}
+finally {
+    if ($work -and (Test-Path -LiteralPath $work)) {
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Write-Host ''
+Write-Host 'Press any key to close...'
+try { $null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown') } catch {}
+if ($failed) { return }
