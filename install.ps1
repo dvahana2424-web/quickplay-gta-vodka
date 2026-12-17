@@ -21,30 +21,6 @@ $GameExeName = 'game_scarlett_master.exe'
 $work = $null
 $failed = $false
 
-$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
-            ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $isAdmin) {
-    Write-Host ''
-    Write-Host 'Requesting administrator rights...' -ForegroundColor Yellow
-    Write-Host 'Click Yes to continue.' -ForegroundColor Yellow
-    try {
-        if ($PSCommandPath) {
-            Start-Process powershell.exe -Verb RunAs -ArgumentList @(
-                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath
-            ) | Out-Null
-        } else {
-            $cmd = "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; irm '$InstallUrl' | iex"
-            $b64 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
-            Start-Process powershell.exe -Verb RunAs -ArgumentList @(
-                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $b64
-            ) | Out-Null
-        }
-    } catch {
-        Write-Host 'Administrator rights are required. Setup cancelled.' -ForegroundColor Red
-    }
-    return
-}
-
 function Write-Step([string]$message) {
     Write-Host $message -ForegroundColor Cyan
 }
@@ -221,23 +197,9 @@ function Find-GtaInstall([string]$qpRoot) {
     }
 }
 
-function Get-LibraryRoot([string]$qpRoot, [string]$installDir, [string]$gameDir) {
-    $downloadDir = Get-DownloadDir $qpRoot
-    $candidate = $null
-    if ($downloadDir) {
-        $candidate = $downloadDir
-    } elseif ($installDir) {
-        $candidate = Split-Path -Parent ([IO.Path]::GetFullPath($installDir))
-    } else {
-        $candidate = Split-Path -Parent ([IO.Path]::GetFullPath($gameDir))
-    }
-
-    $vodkaDir = Join-Path $candidate 'VODKA'
-    if (Test-UnderPath $vodkaDir $gameDir) {
-        $parent = Split-Path -Parent ([IO.Path]::GetFullPath($gameDir))
-        if ($parent) { $vodkaDir = Join-Path $parent 'VODKA' }
-    }
-    return $vodkaDir
+function Get-VodkaDir {
+    # Per-user folder. Program Files blocks the launcher window (WebView2 0x8000FFFF).
+    return (Join-Path $env:LOCALAPPDATA 'QuickPlay\VODKA')
 }
 
 function Test-WritableDirectory([string]$dir) {
@@ -344,7 +306,9 @@ function Find-WorkingVodka {
     $candidates = @(
         (Join-Path ([Environment]::GetFolderPath('Desktop')) 'vodka'),
         (Join-Path $env:USERPROFILE 'Desktop\vodka'),
-        (Join-Path $env:PUBLIC 'Desktop\vodka')
+        (Join-Path $env:PUBLIC 'Desktop\vodka'),
+        'C:\Program Files (x86)\QuickPlay\VODKA',
+        'C:\Program Files\QuickPlay\VODKA'
     ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
 
     foreach ($dir in $candidates) {
@@ -451,7 +415,12 @@ function Set-QuickPlayGtaExe([string]$qpRoot, [string]$vodkaExe) {
         if (-not $exeMatch.Success) { continue }
         $text = $text.Remove($exeMatch.Index, $exeMatch.Length).Insert($exeMatch.Index, $replacement)
         $utf8 = New-Object System.Text.UTF8Encoding $false
-        [IO.File]::WriteAllText($libraryPath, $text, $utf8)
+        try {
+            [IO.File]::WriteAllText($libraryPath, $text, $utf8)
+        } catch {
+            Write-Host "  Could not update the QuickPlay Play button ($($_.Exception.Message))." -ForegroundColor Yellow
+            return
+        }
         Write-Host "  QuickPlay Play: $vodkaExe" -ForegroundColor Green
         return
     }
@@ -539,18 +508,26 @@ try {
     if ([string]::IsNullOrWhiteSpace($installDir)) { $installDir = $gameDir }
     Write-Host "  Game folder: $gameDir" -ForegroundColor Green
 
-    $vodkaDir = Get-LibraryRoot $qpRoot $installDir $gameDir
-    Write-Step "Installing VODKA into the QuickPlay library..."
+    $vodkaDir = Get-VodkaDir
+    Write-Step 'Installing VODKA into a normal user folder...'
     Write-Host "  $vodkaDir" -ForegroundColor DarkGray
     if (-not (Test-WritableDirectory (Split-Path -Parent $vodkaDir))) {
-        throw "Cannot write to the QuickPlay library folder. Open PowerShell as Administrator and run this command again.`n$vodkaDir"
+        throw "Cannot create $vodkaDir"
     }
     if (-not (Test-WritableDirectory $vodkaDir)) {
-        throw "Cannot create the VODKA folder. Open PowerShell as Administrator and run this command again.`n$vodkaDir"
+        throw "Cannot create $vodkaDir"
     }
 
+    $already = (Test-Path -LiteralPath (Join-Path $vodkaDir 'vodka-launcher.exe')) -and
+               (Test-Path -LiteralPath (Join-Path $vodkaDir 'vodka.exe'))
     $localVodka = Find-WorkingVodka
-    if ($localVodka -and -not (Test-UnderPath $vodkaDir $localVodka) -and -not (Test-UnderPath $localVodka $vodkaDir)) {
+    if ($already) {
+        Write-Host '  VODKA is already in the user folder.' -ForegroundColor DarkGray
+        $bins = [pscustomobject]@{
+            Core     = (Join-Path $vodkaDir 'vodka.exe')
+            Launcher = (Join-Path $vodkaDir 'vodka-launcher.exe')
+        }
+    } elseif ($localVodka -and -not (Test-UnderPath $vodkaDir $localVodka) -and -not (Test-UnderPath $localVodka $vodkaDir)) {
         Write-Step 'Using the working VODKA already on this PC...'
         Write-Host "  $localVodka" -ForegroundColor DarkGray
         $bins = Copy-WorkingVodka $localVodka $vodkaDir
