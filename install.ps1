@@ -10,6 +10,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference     = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
+$InstallUrl  = 'https://raw.githubusercontent.com/dvahana2424-web/quickplay-gta-vodka/main/install.ps1'
 $InstallerUa = 'QuickPlayVodkaSetup/1.0'
 $Repo        = 'skuza-oss/vodka'
 $FallbackTag = 'v0.7.7'
@@ -19,6 +20,30 @@ $GameExeName = 'game_scarlett_master.exe'
 
 $work = $null
 $failed = $false
+
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+            ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) {
+    Write-Host ''
+    Write-Host 'Requesting administrator rights...' -ForegroundColor Yellow
+    Write-Host 'Click Yes to continue.' -ForegroundColor Yellow
+    try {
+        if ($PSCommandPath) {
+            Start-Process powershell.exe -Verb RunAs -ArgumentList @(
+                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath
+            ) | Out-Null
+        } else {
+            $cmd = "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; irm '$InstallUrl' | iex"
+            $b64 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
+            Start-Process powershell.exe -Verb RunAs -ArgumentList @(
+                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $b64
+            ) | Out-Null
+        }
+    } catch {
+        Write-Host 'Administrator rights are required. Setup cancelled.' -ForegroundColor Red
+    }
+    return
+}
 
 function Write-Step([string]$message) {
     Write-Host $message -ForegroundColor Cyan
@@ -315,8 +340,62 @@ function Expand-VodkaZip([string]$zipPath, [string]$destDir) {
     return [pscustomobject]@{ Core = $core; Launcher = $launcherExe }
 }
 
+function Find-WorkingVodka {
+    $candidates = @(
+        (Join-Path ([Environment]::GetFolderPath('Desktop')) 'vodka'),
+        (Join-Path $env:USERPROFILE 'Desktop\vodka'),
+        (Join-Path $env:PUBLIC 'Desktop\vodka')
+    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+
+    foreach ($dir in $candidates) {
+        if (-not (Test-Path -LiteralPath $dir)) { continue }
+        $full = [IO.Path]::GetFullPath($dir)
+        $launcher = Join-Path $full 'vodka-launcher.exe'
+        $core = Join-Path $full 'vodka.exe'
+        if ((Test-Path -LiteralPath $launcher) -and (Test-Path -LiteralPath $core)) {
+            return $full
+        }
+    }
+    return $null
+}
+
+function Copy-WorkingVodka([string]$source, [string]$destDir) {
+    if (-not (Test-Path -LiteralPath $destDir)) {
+        New-Item -ItemType Directory -Path $destDir -Force | Out-Null
+    }
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & robocopy.exe $source $destDir /E /NFL /NDL /NJH /NJS /nc /ns /np /R:2 /W:1 `
+            /XD 'cheat gta' webview EBWebView `
+            /XF '*.zip' '*.log' 'vodka-portable.txt' 'launcher-config.json' 'launcher-window.json' '.vodka-install.lock' |
+            Out-Null
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    if ($LASTEXITCODE -ge 8) {
+        throw "Could not copy the working VODKA into $destDir (robocopy exit $LASTEXITCODE)."
+    }
+    foreach ($name in @('vodka-portable.txt', 'launcher-config.json', 'launcher-window.json')) {
+        $path = Join-Path $destDir $name
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+    }
+    $core = Join-Path $destDir 'vodka.exe'
+    $launcherExe = Join-Path $destDir 'vodka-launcher.exe'
+    if (-not (Test-Path -LiteralPath $core) -or -not (Test-Path -LiteralPath $launcherExe)) {
+        throw 'The working VODKA copy is missing vodka.exe or vodka-launcher.exe.'
+    }
+    return [pscustomobject]@{ Core = $core; Launcher = $launcherExe }
+}
+
 function Write-VodkaConfig([string]$destDir, [string]$gameDir, [string]$core, [string]$dataDir, [string]$cacheDir) {
-    $configPath = Join-Path $destDir 'launcher-config.json'
+    # Keep launcher settings in AppData. A portable config inside Program Files
+    # makes WebView2 fail with 0x8000FFFF (catastrophic failure).
+    $configDir = Join-Path $env:APPDATA 'app.skuza.vodka'
+    if (-not (Test-Path -LiteralPath $configDir)) {
+        New-Item -ItemType Directory -Path $configDir -Force | Out-Null
+    }
+    $configPath = Join-Path $configDir 'launcher-config.json'
     $cfg = $null
     if (Test-Path -LiteralPath $configPath) {
         try { $cfg = Read-JsonFile $configPath } catch { $cfg = $null }
@@ -325,6 +404,12 @@ function Write-VodkaConfig([string]$destDir, [string]$gameDir, [string]$core, [s
     if (-not ($cfg.PSObject.Properties.Name -contains 'paths') -or -not $cfg.paths) {
         $cfg | Add-Member -NotePropertyName 'paths' -NotePropertyValue ([pscustomobject]@{}) -Force
     }
+    $existingData = ''
+    $existingCache = ''
+    if ($cfg.paths.PSObject.Properties.Name -contains 'dataDir') { $existingData = [string]$cfg.paths.dataDir }
+    if ($cfg.paths.PSObject.Properties.Name -contains 'cacheDir') { $existingCache = [string]$cfg.paths.cacheDir }
+    if (-not [string]::IsNullOrWhiteSpace($existingData)) { $dataDir = $existingData }
+    if (-not [string]::IsNullOrWhiteSpace($existingCache)) { $cacheDir = $existingCache }
     $values = @{
         gameDir  = $gameDir
         larpExe  = $core
@@ -341,7 +426,8 @@ function Write-VodkaConfig([string]$destDir, [string]$gameDir, [string]$core, [s
     $json = ($cfg | ConvertTo-Json -Depth 30).Trim() + "`n"
     $utf8 = New-Object System.Text.UTF8Encoding $false
     [IO.File]::WriteAllText($configPath, $json, $utf8)
-    [IO.File]::WriteAllBytes((Join-Path $destDir 'vodka-portable.txt'), [byte[]]::new(0))
+    $portable = Join-Path $destDir 'vodka-portable.txt'
+    if (Test-Path -LiteralPath $portable) { Remove-Item -LiteralPath $portable -Force }
 }
 
 function Get-WritableDesktop {
@@ -375,7 +461,7 @@ function New-GtaShortcut([string]$launcher, [string]$workDir, [string]$iconSourc
     $shell = New-Object -ComObject WScript.Shell
     $sc = $shell.CreateShortcut($lnk)
     $sc.TargetPath = $launcher
-    $sc.Arguments = '--play'
+    $sc.Arguments = ''
     $sc.WorkingDirectory = $workDir
     $sc.WindowStyle = 1
     $sc.Description = 'GTA VI'
@@ -435,31 +521,44 @@ try {
         throw "Cannot create the VODKA folder. Open PowerShell as Administrator and run this command again.`n$vodkaDir"
     }
 
-    $work = Join-Path $env:TEMP ('vodka_setup_' + [Guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $work -Force | Out-Null
+    $localVodka = Find-WorkingVodka
+    if ($localVodka -and -not (Test-UnderPath $vodkaDir $localVodka) -and -not (Test-UnderPath $localVodka $vodkaDir)) {
+        Write-Step 'Using the working VODKA already on this PC...'
+        Write-Host "  $localVodka" -ForegroundColor DarkGray
+        $bins = Copy-WorkingVodka $localVodka $vodkaDir
+    } else {
+        $work = Join-Path $env:TEMP ('vodka_setup_' + [Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $work -Force | Out-Null
 
-    $release = Get-VodkaRelease
-    Write-Step "Downloading VODKA $($release.Tag)..."
-    $zipPath = Join-Path $work 'vodka-win64.zip'
-    Save-Url $release.ZipUrl $zipPath
-    $zipInfo = Get-Item -LiteralPath $zipPath
-    if ($zipInfo.Length -lt 5MB) { throw 'The VODKA download is too small to be the real archive.' }
-    $header = New-Object byte[] 2
-    $stream = [IO.File]::OpenRead($zipPath)
-    try { [void]$stream.Read($header, 0, 2) } finally { $stream.Close() }
-    if ($header[0] -ne 0x50 -or $header[1] -ne 0x4B) { throw 'The VODKA download is not a zip file.' }
+        $release = Get-VodkaRelease
+        Write-Step "Downloading VODKA $($release.Tag)..."
+        $zipPath = Join-Path $work 'vodka-win64.zip'
+        Save-Url $release.ZipUrl $zipPath
+        $zipInfo = Get-Item -LiteralPath $zipPath
+        if ($zipInfo.Length -lt 5MB) { throw 'The VODKA download is too small to be the real archive.' }
+        $header = New-Object byte[] 2
+        $stream = [IO.File]::OpenRead($zipPath)
+        try { [void]$stream.Read($header, 0, 2) } finally { $stream.Close() }
+        if ($header[0] -ne 0x50 -or $header[1] -ne 0x4B) { throw 'The VODKA download is not a zip file.' }
 
-    $expected = Get-ExpectedHash $release.Tag $release.SumUrl $work
-    $actual = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($actual -ne $expected.ToLowerInvariant()) {
-        throw "VODKA zip hash does not match the published checksum.`nExpected $expected`nGot      $actual"
+        $expected = Get-ExpectedHash $release.Tag $release.SumUrl $work
+        $actual = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actual -ne $expected.ToLowerInvariant()) {
+            throw "VODKA zip hash does not match the published checksum.`nExpected $expected`nGot      $actual"
+        }
+        Write-Host '  Checksum OK' -ForegroundColor Green
+
+        Write-Step 'Extracting VODKA...'
+        $bins = Expand-VodkaZip $zipPath $vodkaDir
+        $portable = Join-Path $vodkaDir 'vodka-portable.txt'
+        if (Test-Path -LiteralPath $portable) { Remove-Item -LiteralPath $portable -Force }
+        $besideConfig = Join-Path $vodkaDir 'launcher-config.json'
+        if (Test-Path -LiteralPath $besideConfig) { Remove-Item -LiteralPath $besideConfig -Force }
     }
-    Write-Host '  Checksum OK' -ForegroundColor Green
 
-    Write-Step 'Extracting VODKA...'
-    $bins = Expand-VodkaZip $zipPath $vodkaDir
-    $dataDir = Join-Path $vodkaDir 'data'
-    $cacheDir = Join-Path $vodkaDir 'cache'
+    $appConfig = Join-Path $env:APPDATA 'app.skuza.vodka'
+    $dataDir = Join-Path $appConfig 'data'
+    $cacheDir = Join-Path $appConfig 'cache'
     foreach ($dir in @($dataDir, $cacheDir)) {
         if (-not (Test-Path -LiteralPath $dir)) {
             New-Item -ItemType Directory -Path $dir -Force | Out-Null
