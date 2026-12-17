@@ -430,6 +430,34 @@ function Write-VodkaConfig([string]$destDir, [string]$gameDir, [string]$core, [s
     if (Test-Path -LiteralPath $portable) { Remove-Item -LiteralPath $portable -Force }
 }
 
+function Set-QuickPlayGtaExe([string]$qpRoot, [string]$vodkaExe) {
+    $libraryPath = Join-Path $qpRoot 'library.json'
+    if (-not (Test-Path -LiteralPath $libraryPath)) {
+        Write-Host '  library.json was not found, so the Play button was left as it is.' -ForegroundColor Yellow
+        return
+    }
+    $text = [IO.File]::ReadAllText($libraryPath)
+    $titleRx = [regex]'"title"\s*:\s*"(?<title>(?:\\.|[^"\\])*)"'
+    $exeRx = [regex]'"exe_path"\s*:\s*"(?:\\.|[^"\\])*"'
+    $vodkaJson = ($vodkaExe | ConvertTo-Json).Trim()
+    $replacement = '"exe_path": ' + $vodkaJson
+    foreach ($titleMatch in $titleRx.Matches($text)) {
+        $title = [regex]::Unescape($titleMatch.Groups['title'].Value)
+        if (-not (Test-GtaName $title)) { continue }
+        $start = $titleMatch.Index
+        $next = $text.IndexOf('"title"', $start + $titleMatch.Length)
+        $regionEnd = if ($next -lt 0) { $text.Length } else { $next }
+        $exeMatch = $exeRx.Match($text, $start, $regionEnd - $start)
+        if (-not $exeMatch.Success) { continue }
+        $text = $text.Remove($exeMatch.Index, $exeMatch.Length).Insert($exeMatch.Index, $replacement)
+        $utf8 = New-Object System.Text.UTF8Encoding $false
+        [IO.File]::WriteAllText($libraryPath, $text, $utf8)
+        Write-Host "  QuickPlay Play: $vodkaExe" -ForegroundColor Green
+        return
+    }
+    Write-Host '  Grand Theft Auto VI was not in library.json, so the Play button was left as it is.' -ForegroundColor Yellow
+}
+
 function Get-WritableDesktop {
     $candidates = @(
         [Environment]::GetFolderPath('Desktop'),
@@ -571,6 +599,9 @@ try {
     Write-Host "  VODKA core    : $($bins.Core)" -ForegroundColor DarkGray
     Write-Host "  Data          : $dataDir" -ForegroundColor DarkGray
     Write-Host "  Shader cache  : $cacheDir" -ForegroundColor DarkGray
+
+    Write-Step 'Setting QuickPlay library Play to vodka.exe...'
+    Set-QuickPlayGtaExe $qpRoot $bins.Core
 
     Write-Step 'Creating the GTA VI desktop shortcut...'
     $icon = $chosen.Game.Exe.FullName
