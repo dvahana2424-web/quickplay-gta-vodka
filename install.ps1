@@ -11,11 +11,14 @@ $ProgressPreference     = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $InstallUrl  = 'https://raw.githubusercontent.com/dvahana2424-web/quickplay-gta-vodka/main/install.ps1'
-$InstallerUa = 'QuickPlayVodkaSetup/1.0'
+$InstallerUa = 'QuickPlayVodkaSetup/1.1'
 $Repo        = 'skuza-oss/vodka'
-$FallbackTag = 'v0.7.7'
+$PrimaryRepo = 'https://git.vodka.build/skuza/vodka'
 $MirrorRepo  = 'https://git.gtahub.st/skuza/vodka'
-$FallbackSha = '33adef9bf127396137a40876e6ff0eae59da65ca95745c61224234db10961971'
+$MirrorApi   = 'https://git.gtahub.st/api/v1/repos/skuza/vodka/releases?limit=15'
+# Pinned fallback when release APIs are unreachable (match SHA256SUMS on mirror).
+$FallbackTag = 'v0.9.1'
+$FallbackSha = '4d03d6493c246b33a69490f38fe852b56cd525ea1ff137b9d4b28b870410e068'
 $GameExeName = 'game_scarlett_master.exe'
 
 $work = $null
@@ -220,8 +223,9 @@ function Get-VodkaAssetUrls([string]$tag, [string]$fileName) {
     $encTag = [Uri]::EscapeDataString($tag)
     $encFile = [Uri]::EscapeDataString($fileName)
     @(
-        "https://github.com/$Repo/releases/download/$encTag/$encFile",
-        "$MirrorRepo/releases/download/$encTag/$encFile"
+        "$PrimaryRepo/releases/download/$encTag/$encFile",
+        "$MirrorRepo/releases/download/$encTag/$encFile",
+        "https://github.com/$Repo/releases/download/$encTag/$encFile"
     ) | Select-Object -Unique
 }
 
@@ -256,11 +260,57 @@ function Save-UrlFromList([string[]]$urls, [string]$dest) {
         }
         if (Save-UrlIwr $url $dest) { return }
     }
-    $hint = "GitHub may be blocked (HTTP 451) in your region. Try mobile data/VPN or download vodka-win64.zip manually from:`n  $($urls[-1])"
+    $mirror = (Get-VodkaAssetUrls $FallbackTag 'vodka-win64.zip')[1]
+    $hint = @(
+        'GitHub is often blocked (HTTP 451). Use the official mirrors:'
+        "  $mirror"
+        "  https://git.gtahub.st/skuza/vodka/releases/tag/$FallbackTag"
+    ) -join "`n"
     throw "Download failed (curl exit $lastCode).`n$hint"
 }
 
+function New-VodkaReleaseObject([string]$tag) {
+    return [pscustomobject]@{
+        Tag     = $tag
+        ZipUrls = @(Get-VodkaAssetUrls $tag 'vodka-win64.zip')
+        SumUrls = @(Get-VodkaAssetUrls $tag 'SHA256SUMS.txt')
+    }
+}
+
+function Get-VodkaReleaseFromGtahub {
+    $headers = @{ 'User-Agent' = $InstallerUa }
+    $releases = Invoke-RestMethod -Uri $MirrorApi -Headers $headers
+    foreach ($release in @($releases)) {
+        if ($release.draft -or $release.prerelease) { continue }
+        $zip = @($release.assets) | Where-Object { $_.name -eq 'vodka-win64.zip' } | Select-Object -First 1
+        if (-not $zip -or [string]::IsNullOrWhiteSpace($release.tag_name)) { continue }
+        $tag = [string]$release.tag_name
+        Write-Host "  Latest on mirror: $tag" -ForegroundColor DarkGray
+        $obj = New-VodkaReleaseObject $tag
+        $sums = @($release.assets) | Where-Object { $_.name -eq 'SHA256SUMS.txt' } | Select-Object -First 1
+        if ($sums -and $sums.browser_download_url) {
+            $obj.SumUrls = @(
+                [string]$sums.browser_download_url
+                $obj.SumUrls
+            ) | Select-Object -Unique
+        }
+        if ($zip.browser_download_url) {
+            $obj.ZipUrls = @(
+                [string]$zip.browser_download_url
+                $obj.ZipUrls
+            ) | Select-Object -Unique
+        }
+        return $obj
+    }
+    throw 'No stable VODKA release found on gtahub.'
+}
+
 function Get-VodkaRelease {
+    try {
+        return Get-VodkaReleaseFromGtahub
+    } catch {
+        Write-Host "  Could not read gtahub releases ($($_.Exception.Message))." -ForegroundColor Yellow
+    }
     try {
         $headers = @{
             'User-Agent' = $InstallerUa
@@ -268,34 +318,23 @@ function Get-VodkaRelease {
         }
         $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers $headers
         $zip = @($release.assets) | Where-Object { $_.name -eq 'vodka-win64.zip' } | Select-Object -First 1
-        $sums = @($release.assets) | Where-Object { $_.name -eq 'SHA256SUMS.txt' } | Select-Object -First 1
         if ($release.tag_name -and $zip.browser_download_url) {
             $tag = [string]$release.tag_name
-            return [pscustomobject]@{
-                Tag     = $tag
-                ZipUrls = @(
-                    [string]$zip.browser_download_url
-                    (Get-VodkaAssetUrls $tag 'vodka-win64.zip')[-1]
-                ) | Select-Object -Unique
-                SumUrls = @(
-                    $(if ($sums) { [string]$sums.browser_download_url } else { '' })
-                    (Get-VodkaAssetUrls $tag 'SHA256SUMS.txt')[-1]
-                ) | Where-Object { $_ } | Select-Object -Unique
-            }
+            Write-Host "  Latest on GitHub: $tag" -ForegroundColor DarkGray
+            $obj = New-VodkaReleaseObject $tag
+            $obj.ZipUrls = @([string]$zip.browser_download_url) + @($obj.ZipUrls) | Select-Object -Unique
+            return $obj
         }
     } catch {
-        Write-Host "  Could not read the latest release ($($_.Exception.Message)). Using $FallbackTag + mirror." -ForegroundColor Yellow
+        Write-Host "  Could not read GitHub latest ($($_.Exception.Message))." -ForegroundColor Yellow
     }
-    return [pscustomobject]@{
-        Tag     = $FallbackTag
-        ZipUrls = @(Get-VodkaAssetUrls $FallbackTag 'vodka-win64.zip')
-        SumUrls = @(Get-VodkaAssetUrls $FallbackTag 'SHA256SUMS.txt')
-    }
+    Write-Host "  Using pinned fallback $FallbackTag." -ForegroundColor Yellow
+    return (New-VodkaReleaseObject $FallbackTag)
 }
 
 function Get-ExpectedHash([string]$tag, [string[]]$sumUrls, [string]$workDir) {
-    if ($tag -eq $FallbackTag) { return $FallbackSha }
     if (-not $sumUrls -or $sumUrls.Count -eq 0) {
+        if ($tag -eq $FallbackTag) { return $FallbackSha }
         throw "No SHA256SUMS.txt URLs for VODKA $tag."
     }
     $sumFile = Join-Path $workDir 'SHA256SUMS.txt'
