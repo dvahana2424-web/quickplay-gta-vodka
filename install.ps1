@@ -14,7 +14,7 @@ $InstallUrl  = 'https://raw.githubusercontent.com/dvahana2424-web/quickplay-gta-
 $InstallerUa = 'QuickPlayVodkaSetup/1.0'
 $Repo        = 'skuza-oss/vodka'
 $FallbackTag = 'v0.7.7'
-$FallbackZip = 'https://github.com/skuza-oss/vodka/releases/download/v0.7.7/vodka-win64.zip'
+$MirrorRepo  = 'https://git.gtahub.st/skuza/vodka'
 $FallbackSha = '33adef9bf127396137a40876e6ff0eae59da65ca95745c61224234db10961971'
 $GameExeName = 'game_scarlett_master.exe'
 
@@ -216,19 +216,48 @@ function Test-WritableDirectory([string]$dir) {
     }
 }
 
-function Save-Url([string]$url, [string]$dest) {
-    if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
-        $prev = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        try {
-            & curl.exe -fL --retry 5 --retry-delay 2 -A $InstallerUa -o $dest $url 2>&1 | Out-Null
-        } finally {
-            $ErrorActionPreference = $prev
-        }
-        if ($LASTEXITCODE -ne 0) { throw "Download failed (curl exit $LASTEXITCODE)." }
-        return
+function Get-VodkaAssetUrls([string]$tag, [string]$fileName) {
+    $encTag = [Uri]::EscapeDataString($tag)
+    $encFile = [Uri]::EscapeDataString($fileName)
+    @(
+        "https://github.com/$Repo/releases/download/$encTag/$encFile",
+        "$MirrorRepo/releases/download/$encTag/$encFile"
+    ) | Select-Object -Unique
+}
+
+function Save-UrlCurl([string]$url, [string]$dest) {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & curl.exe -fL --retry 3 --retry-delay 2 -A $InstallerUa -o $dest $url 2>&1 | Out-Null
+    } finally {
+        $ErrorActionPreference = $prev
     }
-    Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing -UserAgent $InstallerUa
+    return ($LASTEXITCODE -eq 0)
+}
+
+function Save-UrlIwr([string]$url, [string]$dest) {
+    try {
+        Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing -UserAgent $InstallerUa
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Save-UrlFromList([string[]]$urls, [string]$dest) {
+    if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Force }
+    $lastCode = 0
+    foreach ($url in $urls) {
+        Write-Host "  try $url" -ForegroundColor DarkGray
+        if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+            if (Save-UrlCurl $url $dest) { return }
+            $lastCode = $LASTEXITCODE
+        }
+        if (Save-UrlIwr $url $dest) { return }
+    }
+    $hint = "GitHub may be blocked (HTTP 451) in your region. Try mobile data/VPN or download vodka-win64.zip manually from:`n  $($urls[-1])"
+    throw "Download failed (curl exit $lastCode).`n$hint"
 }
 
 function Get-VodkaRelease {
@@ -241,27 +270,41 @@ function Get-VodkaRelease {
         $zip = @($release.assets) | Where-Object { $_.name -eq 'vodka-win64.zip' } | Select-Object -First 1
         $sums = @($release.assets) | Where-Object { $_.name -eq 'SHA256SUMS.txt' } | Select-Object -First 1
         if ($release.tag_name -and $zip.browser_download_url) {
+            $tag = [string]$release.tag_name
             return [pscustomobject]@{
-                Tag    = [string]$release.tag_name
-                ZipUrl = [string]$zip.browser_download_url
-                SumUrl = $(if ($sums) { [string]$sums.browser_download_url } else { '' })
+                Tag     = $tag
+                ZipUrls = @(
+                    [string]$zip.browser_download_url
+                    (Get-VodkaAssetUrls $tag 'vodka-win64.zip')[-1]
+                ) | Select-Object -Unique
+                SumUrls = @(
+                    $(if ($sums) { [string]$sums.browser_download_url } else { '' })
+                    (Get-VodkaAssetUrls $tag 'SHA256SUMS.txt')[-1]
+                ) | Where-Object { $_ } | Select-Object -Unique
             }
         }
     } catch {
-        Write-Host "  Could not read the latest release ($($_.Exception.Message)). Using $FallbackTag." -ForegroundColor Yellow
+        Write-Host "  Could not read the latest release ($($_.Exception.Message)). Using $FallbackTag + mirror." -ForegroundColor Yellow
     }
     return [pscustomobject]@{
-        Tag    = $FallbackTag
-        ZipUrl = $FallbackZip
-        SumUrl = "https://github.com/$Repo/releases/download/$FallbackTag/SHA256SUMS.txt"
+        Tag     = $FallbackTag
+        ZipUrls = @(Get-VodkaAssetUrls $FallbackTag 'vodka-win64.zip')
+        SumUrls = @(Get-VodkaAssetUrls $FallbackTag 'SHA256SUMS.txt')
     }
 }
 
-function Get-ExpectedHash([string]$tag, [string]$sumUrl, [string]$workDir) {
+function Get-ExpectedHash([string]$tag, [string[]]$sumUrls, [string]$workDir) {
     if ($tag -eq $FallbackTag) { return $FallbackSha }
-    if ([string]::IsNullOrWhiteSpace($sumUrl)) { throw "No SHA256SUMS.txt for VODKA $tag." }
+    if (-not $sumUrls -or $sumUrls.Count -eq 0) {
+        throw "No SHA256SUMS.txt URLs for VODKA $tag."
+    }
     $sumFile = Join-Path $workDir 'SHA256SUMS.txt'
-    Save-Url $sumUrl $sumFile
+    try {
+        Save-UrlFromList $sumUrls $sumFile
+    } catch {
+        if ($tag -eq $FallbackTag) { return $FallbackSha }
+        throw
+    }
     $line = @(Get-Content -LiteralPath $sumFile) | Where-Object { $_ -match 'vodka-win64\.zip' } | Select-Object -First 1
     if ($line -match '([a-fA-F0-9]{64})') { return $Matches[1].ToLowerInvariant() }
     throw "SHA256SUMS.txt for $tag does not list vodka-win64.zip."
@@ -538,7 +581,7 @@ try {
         $release = Get-VodkaRelease
         Write-Step "Downloading VODKA $($release.Tag)..."
         $zipPath = Join-Path $work 'vodka-win64.zip'
-        Save-Url $release.ZipUrl $zipPath
+        Save-UrlFromList @($release.ZipUrls) $zipPath
         $zipInfo = Get-Item -LiteralPath $zipPath
         if ($zipInfo.Length -lt 5MB) { throw 'The VODKA download is too small to be the real archive.' }
         $header = New-Object byte[] 2
@@ -546,7 +589,7 @@ try {
         try { [void]$stream.Read($header, 0, 2) } finally { $stream.Close() }
         if ($header[0] -ne 0x50 -or $header[1] -ne 0x4B) { throw 'The VODKA download is not a zip file.' }
 
-        $expected = Get-ExpectedHash $release.Tag $release.SumUrl $work
+        $expected = Get-ExpectedHash $release.Tag @($release.SumUrls) $work
         $actual = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($actual -ne $expected.ToLowerInvariant()) {
             throw "VODKA zip hash does not match the published checksum.`nExpected $expected`nGot      $actual"
