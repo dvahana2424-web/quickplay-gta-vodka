@@ -11,14 +11,16 @@ $ProgressPreference     = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $InstallUrl  = 'https://raw.githubusercontent.com/dvahana2424-web/quickplay-gta-vodka/main/install.ps1'
-$InstallerUa = 'QuickPlayVodkaSetup/1.1'
+$InstallerUa = 'QuickPlayVodkaSetup/1.2'
 $Repo        = 'skuza-oss/vodka'
 $PrimaryRepo = 'https://git.vodka.build/skuza/vodka'
-$MirrorRepo  = 'https://git.gtahub.st/skuza/vodka'
-$MirrorApi   = 'https://git.gtahub.st/api/v1/repos/skuza/vodka/releases?limit=15'
+# Old gtahub path skuza/vodka is gone; releases mirrored here (vodka.build Gitea mirror).
+$MirrorRepo  = 'https://git.gtahub.st/github/git.vodka.build--skuza--vodka'
+$MirrorApi   = 'https://git.gtahub.st/api/v1/repos/github/git.vodka.build--skuza--vodka/releases?limit=15'
+$MirrorReleasesPage = 'https://git.gtahub.st/github/git.vodka.build--skuza--vodka/releases'
 # Pinned fallback when release APIs are unreachable (match SHA256SUMS on mirror).
-$FallbackTag = 'v0.9.1'
-$FallbackSha = '4d03d6493c246b33a69490f38fe852b56cd525ea1ff137b9d4b28b870410e068'
+$FallbackTag = 'v0.9.2'
+$FallbackSha = '8661734d7297ecf32f295c882f81f193d0ed5b208aa2a840608133d46a92fb3c'
 $GameExeName = 'game_scarlett_master.exe'
 
 $work = $null
@@ -223,8 +225,9 @@ function Get-VodkaAssetUrls([string]$tag, [string]$fileName) {
     $encTag = [Uri]::EscapeDataString($tag)
     $encFile = [Uri]::EscapeDataString($fileName)
     @(
-        "$PrimaryRepo/releases/download/$encTag/$encFile",
         "$MirrorRepo/releases/download/$encTag/$encFile",
+        "https://git.gtahub.st/AlphaJack/vodka_backup/releases/download/$encTag/$encFile",
+        "$PrimaryRepo/releases/download/$encTag/$encFile",
         "https://github.com/$Repo/releases/download/$encTag/$encFile"
     ) | Select-Object -Unique
 }
@@ -264,7 +267,7 @@ function Save-UrlFromList([string[]]$urls, [string]$dest) {
     $hint = @(
         'GitHub is often blocked (HTTP 451). Use the official mirrors:'
         "  $mirror"
-        "  https://git.gtahub.st/skuza/vodka/releases/tag/$FallbackTag"
+        "  $MirrorReleasesPage/tag/$FallbackTag"
     ) -join "`n"
     throw "Download failed (curl exit $lastCode).`n$hint"
 }
@@ -302,7 +305,7 @@ function Get-VodkaReleaseFromGtahub {
         }
         return $obj
     }
-    throw 'No stable VODKA release found on gtahub.'
+    throw 'No stable VODKA release found on the gtahub mirror.'
 }
 
 function Get-VodkaRelease {
